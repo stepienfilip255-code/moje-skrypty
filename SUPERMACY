@@ -1,0 +1,1705 @@
+-- =====================================================
+-- SUPREMACY V60 — WalkFling (IY-style) + Toggle + Noclip Fix
+-- EDUKACYJNE — używanie w grach online = BAN
+-- =====================================================
+
+local Players      = game:GetService("Players")
+local RunService   = game:GetService("RunService")
+local UIS          = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local HttpService  = game:GetService("HttpService")
+
+local lp    = Players.LocalPlayer
+local mouse = lp:GetMouse()
+local cam   = workspace.CurrentCamera
+
+local connections = {}
+local loops = {}
+local function track(conn) table.insert(connections, conn) return conn end
+local function cleanupOld()
+    for _, c in ipairs(connections) do
+        pcall(function() if c.Disconnect then c:Disconnect() end end)
+    end
+    for _, t in ipairs(loops) do
+        pcall(function() if t.cancel then t:cancel() end end)
+    end
+    connections = {}
+    loops = {}
+end
+local function trackLoop(thread) table.insert(loops, thread) return thread end
+cleanupOld()
+
+local targetParent
+if type(gethui) == "function" then
+    local ok, res = pcall(gethui)
+    if ok and res then targetParent = res end
+end
+if not targetParent then
+    local ok, cg = pcall(function() return game:GetService("CoreGui") end)
+    if ok and cg then targetParent = cg end
+end
+if not targetParent then targetParent = lp:WaitForChild("PlayerGui") end
+
+for _, oldGui in pairs(targetParent:GetChildren()) do
+    if oldGui.Name:match("Supremacy") then oldGui:Destroy() end
+end
+
+local S = {
+    Aim = false, AutoShoot = false,
+    AimSmoothness = 0.15, FOV = 150,
+    TeamCheck = true, WallCheck = false,
+    FOVCircle = true, TargetLock = true,
+    HardLock = true,
+    Fly = false, FlySpeed = 65,
+    SpeedEnabled = false, WalkSpeed = 75, FixSpeed = false,
+    JumpPower = 50, JumpPowerEnabled = false,
+    InfJ = false, Noclip = false, FastSpin = false,
+    ESP = false, ESPName = true, ESPDistance = true,
+    ESPTeamColor = true,
+    GodMode = false, ClickTP = false, AutoTP = false,
+    AntiFling = false,
+    AntiFlingMode = "Guard",
+    WalkFling = false,
+    WalkFlingPower = 10000,
+    WalkFlingLift = 0.1,
+}
+
+local lockTarget           = nil
+local originalCollisions   = {}
+local toggleButtons        = {}
+local sliders              = {}
+local lastValidPos         = nil
+local lastGoodPos          = nil
+local lastGoodVel          = Vector3.zero
+local lastNoclipCheck      = 0
+local godModeConnection    = nil
+local espObjects           = {}
+local cachedRoot           = nil
+local cachedHum            = nil
+local originalJumpPower    = nil
+local originalJumpHeight   = nil
+local originalUseJumpPower = nil
+local originalWalkSpeed    = nil
+local velocityBuffers      = {}
+local fovCircle, lockLine
+local notifHolder
+local sg, main, cfPanel, tpPanel
+
+-- ⚡ WalkFling stan
+local walkFlinging = false
+local walkFlingThread = nil
+local walkFlingPrevNoclip = false
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.FilterDescendantsInstances = { lp.Character, cam }
+
+local hasFS = (typeof(writefile) == "function")
+    and (typeof(readfile) == "function")
+    and (typeof(isfile) == "function")
+    and (typeof(listfiles) == "function")
+    and (typeof(isfolder) == "function")
+    and (typeof(makefolder) == "function")
+
+local CONFIG_DIR = "Supremacy_configs"
+local memConfigs = _G.SupremacyConfigs or {}
+_G.SupremacyConfigs = memConfigs
+
+local function ensureDir()
+    if not hasFS then return end
+    local ok, isf = pcall(function() return isfolder(CONFIG_DIR) end)
+    if ok and not isf then pcall(function() makefolder(CONFIG_DIR) end) end
+end
+local function configPath(name) return CONFIG_DIR .. "/" .. name .. ".json" end
+local function listConfigs()
+    if not hasFS then
+        local out = {}
+        for name, _ in pairs(memConfigs) do
+            if name ~= "_last" then table.insert(out, name) end
+        end
+        return out
+    end
+    ensureDir()
+    local out = {}
+    local ok, files = pcall(function() return listfiles(CONFIG_DIR) end)
+    if ok and files then
+        for _, f in pairs(files) do
+            local name = f:match("([^/\\]+)%.json$")
+            if name and name ~= "_last" then table.insert(out, name) end
+        end
+    end
+    return out
+end
+local function saveConfigAs(name)
+    if not name or name == "" then return false end
+    local data = HttpService:JSONEncode(S)
+    if hasFS then
+        ensureDir()
+        local ok, err = pcall(function() writefile(configPath(name), data) end)
+        if not ok then warn("[Supremacy] saveConfigAs error: " .. tostring(err)) end
+        return ok
+    else
+        memConfigs[name] = data
+        return true
+    end
+end
+local function loadConfigByName(name)
+    if not name or name == "" then return false end
+    local data
+    if hasFS then
+        local ok, res = pcall(function() return readfile(configPath(name)) end)
+        if ok then data = res
+        else warn("[Supremacy] loadConfigByName error: " .. tostring(res)) end
+    else
+        data = memConfigs[name]
+    end
+    if not data then return false end
+    local ok, decoded = pcall(function() return HttpService:JSONDecode(data) end)
+    if not ok or type(decoded) ~= "table" then return false end
+    for k, v in pairs(decoded) do
+        if S[k] ~= nil and type(S[k]) == type(v) then S[k] = v end
+    end
+    return true
+end
+local function deleteConfigByName(name)
+    if not name or name == "" then return false end
+    if hasFS then
+        local ok, err = pcall(function() delfile(configPath(name)) end)
+        if not ok then warn("[Supremacy] deleteConfig error: " .. tostring(err)) end
+        return ok
+    else
+        memConfigs[name] = nil
+        return true
+    end
+end
+
+local LAST_FILE = CONFIG_DIR .. "/_last.json"
+local function saveConfig()
+    local data = HttpService:JSONEncode(S)
+    if hasFS then
+        ensureDir()
+        local ok, err = pcall(function() writefile(LAST_FILE, data) end)
+        if not ok then warn("[Supremacy] saveConfig error: " .. tostring(err)) end
+    else
+        memConfigs["_last"] = data
+    end
+end
+local function loadConfig()
+    local data
+    if hasFS then
+        local ok, res = pcall(function() return readfile(LAST_FILE) end)
+        if ok then data = res end
+    else
+        data = memConfigs["_last"]
+    end
+    if not data then return false end
+    local ok, decoded = pcall(function() return HttpService:JSONDecode(data) end)
+    if not ok or type(decoded) ~= "table" then return false end
+    for k, v in pairs(decoded) do
+        if S[k] ~= nil and type(S[k]) == type(v) then S[k] = v end
+    end
+    return true
+end
+
+local function notify(text, color)
+    if not notifHolder then return end
+    local n = Instance.new("Frame")
+    n.Size = UDim2.new(0, 230, 0, 30)
+    n.BackgroundColor3 = Color3.fromRGB(30, 30, 38)
+    n.BorderSizePixel = 0
+    n.Parent = notifHolder
+    Instance.new("UICorner", n).CornerRadius = UDim.new(0, 6)
+    local accent = Instance.new("Frame")
+    accent.Size = UDim2.new(0, 4, 1, 0)
+    accent.BackgroundColor3 = color or Color3.fromRGB(180, 0, 0)
+    accent.BorderSizePixel = 0
+    accent.Parent = n
+    Instance.new("UICorner", accent).CornerRadius = UDim.new(0, 2)
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -18, 1, 0)
+    lbl.Position = UDim2.new(0, 12, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = text
+    lbl.TextColor3 = Color3.fromRGB(230, 230, 240)
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 13
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = n
+    task.delay(2, function()
+        TweenService:Create(n, TweenInfo.new(0.4), {BackgroundTransparency = 1}):Play()
+        TweenService:Create(lbl, TweenInfo.new(0.4), {TextTransparency = 1}):Play()
+        TweenService:Create(accent, TweenInfo.new(0.4), {BackgroundTransparency = 1}):Play()
+        task.wait(0.4)
+        if n then n:Destroy() end
+    end)
+end
+
+local function applySpin(hrp)
+    if not hrp then return end
+    for _, v in pairs(hrp:GetChildren()) do
+        if v.Name == "PhysicsSpinning" then v:Destroy() end
+    end
+    if not S.FastSpin then return end
+    if lockTarget and S.Aim then return end
+    local spin = Instance.new("BodyAngularVelocity")
+    spin.Name = "PhysicsSpinning"
+    spin.Parent = hrp
+    spin.MaxTorque = Vector3.new(0, math.huge, 0)
+    spin.AngularVelocity = Vector3.new(0, 150, 0)
+end
+local function removeSpin(hrp)
+    if not hrp then return end
+    for _, v in pairs(hrp:GetChildren()) do
+        if v.Name == "PhysicsSpinning" then v:Destroy() end
+    end
+end
+
+local function ToggleNoclip(state)
+    local char = lp.Character
+    if not char then return end
+    S.Noclip = state
+    if toggleButtons["Noclip"] then
+        local btn = toggleButtons["Noclip"]
+        btn.Text = "  NOCLIP (P): " .. (state and "ON" or "OFF")
+        TweenService:Create(btn, TweenInfo.new(0.15), {
+            BackgroundColor3 = state and Color3.fromRGB(140, 0, 0) or Color3.fromRGB(35, 35, 40)
+        }):Play()
+    end
+    if state then
+        for _, v in pairs(char:GetDescendants()) do
+            if v:IsA("BasePart") then
+                if originalCollisions[v] == nil then
+                    originalCollisions[v] = v.CanCollide
+                end
+                v.CanCollide = false
+            end
+        end
+    else
+        for part, was in pairs(originalCollisions) do
+            if part and part.Parent then part.CanCollide = was end
+        end
+        originalCollisions = {}
+    end
+end
+
+local function applyJumpPower()
+    local char = lp.Character
+    if not char then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    if S.JumpPowerEnabled then
+        if originalJumpPower == nil then
+            originalUseJumpPower = hum.UseJumpPower
+            originalJumpPower = hum.JumpPower
+            originalJumpHeight = hum.JumpHeight
+        end
+        hum.UseJumpPower = true
+        hum.JumpPower = S.JumpPower
+    else
+        if originalJumpPower ~= nil then
+            hum.UseJumpPower = originalUseJumpPower
+            hum.JumpPower = originalJumpPower
+            hum.JumpHeight = originalJumpHeight
+        end
+    end
+end
+
+local function applySpeed()
+    local char = lp.Character
+    if not char then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    if S.SpeedEnabled and not S.FixSpeed then
+        if originalWalkSpeed == nil then originalWalkSpeed = hum.WalkSpeed end
+        hum.WalkSpeed = S.WalkSpeed
+    else
+        if originalWalkSpeed ~= nil then
+            hum.WalkSpeed = originalWalkSpeed
+            originalWalkSpeed = nil
+        end
+    end
+end
+
+local function clearESPFor(p)
+    local data = espObjects[p]
+    if data then
+        if data.highlight then pcall(function() data.highlight:Destroy() end) end
+        if data.bb then pcall(function() data.bb:Destroy() end) end
+    end
+    if p.Character then
+        local h = p.Character:FindFirstChild("MatchESP")
+        if h then h:Destroy() end
+        local bb = p.Character:FindFirstChild("ESPBB")
+        if bb then bb:Destroy() end
+    end
+    espObjects[p] = nil
+end
+local function ClearAllESP()
+    for _, p in pairs(Players:GetPlayers()) do clearESPFor(p) end
+end
+local function buildESPFor(p)
+    local char = p.Character
+    if not char then return end
+    clearESPFor(p)
+    local data = {}
+    local h = Instance.new("Highlight")
+    h.Name = "MatchESP"
+    h.FillColor = (S.ESPTeamColor and p.Team and p.Team.TeamColor.Color) or Color3.fromRGB(180, 0, 0)
+    h.OutlineColor = Color3.fromRGB(255, 255, 255)
+    h.FillTransparency = 0.5
+    h.OutlineTransparency = 0
+    h.Adornee = char
+    h.Parent = char
+    data.highlight = h
+    local bb = Instance.new("BillboardGui")
+    bb.Name = "ESPBB"
+    bb.Size = UDim2.new(0, 200, 0, 20)
+    bb.StudsOffset = Vector3.new(0, 3, 0)
+    bb.AlwaysOnTop = true
+    bb.Adornee = char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
+    bb.Parent = char
+    local t = Instance.new("TextLabel")
+    t.Size = UDim2.new(1, 0, 1, 0)
+    t.BackgroundTransparency = 1
+    t.TextColor3 = Color3.fromRGB(255, 255, 255)
+    t.TextStrokeTransparency = 0
+    t.Font = Enum.Font.GothamBold
+    t.TextSize = 13
+    t.Parent = bb
+    data.bb = bb
+    espObjects[p] = data
+end
+local function UpdateESP()
+    if not S.ESP then ClearAllESP() return end
+    for _, p in pairs(Players:GetPlayers()) do
+        if p ~= lp and p.Character then
+            local data = espObjects[p]
+            local validHighlight = data and data.highlight and data.highlight.Parent == p.Character
+            local validBB = data and data.bb and data.bb.Parent == p.Character
+            if not (validHighlight and validBB) then
+                clearESPFor(p)
+                data = nil
+            end
+            if not data then buildESPFor(p) end
+            data = espObjects[p]
+            if data and data.highlight then
+                data.highlight.FillColor = (S.ESPTeamColor and p.Team and p.Team.TeamColor.Color) or Color3.fromRGB(180, 0, 0)
+            end
+        end
+    end
+end
+local function updateESPText()
+    if not S.ESP then return end
+    for _, p in pairs(Players:GetPlayers()) do
+        if p ~= lp then
+            local data = espObjects[p]
+            if data and data.bb and data.bb.Parent then
+                local root = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+                if root then
+                    local parts = {}
+                    if S.ESPName then table.insert(parts, p.Name) end
+                    if S.ESPDistance then
+                        table.insert(parts, string.format("[%d]", (root.Position - cam.CFrame.Position).Magnitude))
+                    end
+                    data.bb.TextLabel.Text = table.concat(parts, " ")
+                end
+            end
+        end
+    end
+end
+local function setupGodMode(char)
+    if godModeConnection then godModeConnection:Disconnect() end
+    task.spawn(function()
+        local hum = char:WaitForChild("Humanoid", 10)
+        if not hum then return end
+        godModeConnection = hum.HealthChanged:Connect(function(health)
+            if S.GodMode and health > 0 and health < hum.MaxHealth then
+                hum.Health = hum.MaxHealth
+            end
+        end)
+        if S.GodMode then hum.Health = hum.MaxHealth end
+    end)
+end
+
+local hasDrawing = (typeof(Drawing) == "table") or (Drawing ~= nil)
+local function ensureDrawings()
+    if not hasDrawing then return end
+    if not fovCircle then
+        fovCircle = Drawing.new("Circle")
+        fovCircle.Thickness = 1
+        fovCircle.NumSides = 60
+        fovCircle.Color = Color3.fromRGB(180, 0, 0)
+        fovCircle.Filled = false
+        fovCircle.Transparency = 1
+        fovCircle.Visible = false
+    end
+    if not lockLine then
+        lockLine = Drawing.new("Line")
+        lockLine.Thickness = 1
+        lockLine.Color = Color3.fromRGB(255, 0, 0)
+        lockLine.Transparency = 1
+        lockLine.Visible = false
+    end
+end
+
+local rayCheckParams = RaycastParams.new()
+rayCheckParams.FilterType = Enum.RaycastFilterType.Exclude
+
+-- ============ GUI ============
+sg = Instance.new("ScreenGui")
+sg.Name = "Supremacy_V60 "
+sg.ResetOnSpawn = false
+sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+pcall(function() sg.Parent = targetParent end)
+if not sg.Parent then sg.Parent = lp:WaitForChild("PlayerGui") end
+
+notifHolder = Instance.new("Frame")
+notifHolder.Name = "Notifs"
+notifHolder.Size = UDim2.new(0, 240, 0, 400)
+notifHolder.Position = UDim2.new(1, -250, 0, 20)
+notifHolder.BackgroundTransparency = 1
+notifHolder.Parent = sg
+local nLayout = Instance.new("UIListLayout", notifHolder)
+nLayout.Padding = UDim.new(0, 6)
+nLayout.SortOrder = Enum.SortOrder.LayoutOrder
+nLayout.VerticalAlignment = Enum.VerticalAlignment.Top
+
+main = Instance.new("Frame", sg)
+main.Size = UDim2.new(0, 260, 0, 480)
+main.Position = UDim2.new(0.08, 0, 0.15, 0)
+main.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+main.Active = false
+main.Draggable = false
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 10)
+local stroke = Instance.new("UIStroke", main)
+stroke.Color = Color3.fromRGB(90, 0, 0)
+stroke.Thickness = 1
+
+local title = Instance.new("TextLabel", main)
+title.Size = UDim2.new(1, 0, 0, 36)
+title.Text = "  ⚔ SUPREMACY V60"
+title.TextColor3 = Color3.new(1, 1, 1)
+title.BackgroundColor3 = Color3.fromRGB(45, 0, 0)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 15
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = main
+Instance.new("UICorner", title).CornerRadius = UDim.new(0, 10)
+title.Active = true
+
+local dragging, dragStart, startPos
+track(title.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+    or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = main.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then dragging = false end
+        end)
+    end
+end))
+track(UIS.InputChanged:Connect(function(input)
+    if not dragging then return end
+    if input.UserInputType == Enum.UserInputType.MouseMovement
+    or input.UserInputType == Enum.UserInputType.Touch then
+        local delta = input.Position - dragStart
+        main.Position = UDim2.new(
+            startPos.X.Scale, startPos.X.Offset + delta.X,
+            startPos.Y.Scale, startPos.Y.Offset + delta.Y
+        )
+    end
+end))
+track(UIS.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+    or input.UserInputType == Enum.UserInputType.Touch then dragging = false end
+end))
+
+local tabBar = Instance.new("Frame", main)
+tabBar.Size = UDim2.new(1, -10, 0, 26)
+tabBar.Position = UDim2.new(0, 5, 0, 42)
+tabBar.BackgroundTransparency = 1
+tabBar.Parent = main
+local tabLayout = Instance.new("UIListLayout", tabBar)
+tabLayout.FillDirection = Enum.FillDirection.Horizontal
+tabLayout.Padding = UDim.new(0, 4)
+
+local content = Instance.new("Frame", main)
+content.Size = UDim2.new(1, -10, 1, -118)
+content.Position = UDim2.new(0, 5, 0, 74)
+content.BackgroundTransparency = 1
+content.Parent = main
+
+local scroll = Instance.new("ScrollingFrame", content)
+scroll.Size = UDim2.new(1, 0, 1, 0)
+scroll.BackgroundTransparency = 1
+scroll.BorderSizePixel = 0
+scroll.ScrollBarThickness = 3
+scroll.ScrollBarImageColor3 = Color3.fromRGB(180, 0, 0)
+scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+scroll.Parent = content
+local sLayout = Instance.new("UIListLayout", scroll)
+sLayout.Padding = UDim.new(0, 4)
+sLayout.SortOrder = Enum.SortOrder.LayoutOrder
+
+local configBar = Instance.new("Frame", main)
+configBar.Size = UDim2.new(1, -10, 0, 30)
+configBar.Position = UDim2.new(0, 5, 1, -36)
+configBar.BackgroundTransparency = 1
+configBar.Parent = main
+local cLayout = Instance.new("UIListLayout", configBar)
+cLayout.FillDirection = Enum.FillDirection.Horizontal
+cLayout.Padding = UDim.new(0, 4)
+cLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+local function makeConfigBtn(text, color, callback)
+    local b = Instance.new("TextButton", configBar)
+    b.Size = UDim2.new(0.24, 0, 1, 0)
+    b.Text = text
+    b.BackgroundColor3 = color
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 12
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
+    b.MouseButton1Click:Connect(callback)
+    return b
+end
+
+cfPanel = Instance.new("Frame", sg)
+cfPanel.Name = "ConfigPanel"
+cfPanel.Size = UDim2.new(0, 260, 0, 320)
+cfPanel.Position = UDim2.new(0.08, 280, 0.15, 0)
+cfPanel.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+cfPanel.Visible = false
+cfPanel.Active = false
+cfPanel.Draggable = false
+cfPanel.ZIndex = 100
+Instance.new("UICorner", cfPanel).CornerRadius = UDim.new(0, 10)
+local cfStroke = Instance.new("UIStroke", cfPanel)
+cfStroke.Color = Color3.fromRGB(90, 0, 0)
+cfStroke.Thickness = 1
+
+local cfTitle = Instance.new("TextLabel", cfPanel)
+cfTitle.Size = UDim2.new(1, 0, 0, 36)
+cfTitle.Text = "  💾 ZARZĄDZANIE CONFIGAMI"
+cfTitle.TextColor3 = Color3.new(1, 1, 1)
+cfTitle.BackgroundColor3 = Color3.fromRGB(45, 0, 0)
+cfTitle.Font = Enum.Font.GothamBold
+cfTitle.TextSize = 13
+cfTitle.TextXAlignment = Enum.TextXAlignment.Left
+cfTitle.Parent = cfPanel
+Instance.new("UICorner", cfTitle).CornerRadius = UDim.new(0, 10)
+cfTitle.Active = true
+
+do
+    local dr, ds, sp
+    cfTitle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+            dr = true; ds = input.Position; sp = cfPanel.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dr = false end
+            end)
+        end
+    end)
+    track(UIS.InputChanged:Connect(function(input)
+        if not dr then return end
+        if input.UserInputType == Enum.UserInputType.MouseMovement
+        or input.UserInputType == Enum.UserInputType.Touch then
+            local d = input.Position - ds
+            cfPanel.Position = UDim2.new(sp.X.Scale, sp.X.Offset + d.X, sp.Y.Scale, sp.Y.Offset + d.Y)
+        end
+    end))
+    track(UIS.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then dr = false end
+    end))
+end
+
+local cfInputBar = Instance.new("Frame", cfPanel)
+cfInputBar.Size = UDim2.new(1, -12, 0, 30)
+cfInputBar.Position = UDim2.new(0, 6, 0, 42)
+cfInputBar.BackgroundTransparency = 1
+cfInputBar.Parent = cfPanel
+
+local cfNameBox = Instance.new("TextBox", cfInputBar)
+cfNameBox.Size = UDim2.new(0.65, 0, 1, 0)
+cfNameBox.BackgroundColor3 = Color3.fromRGB(35, 35, 42)
+cfNameBox.TextColor3 = Color3.new(1, 1, 1)
+cfNameBox.PlaceholderText = "nazwa configu..."
+cfNameBox.PlaceholderColor3 = Color3.fromRGB(150, 150, 160)
+cfNameBox.Font = Enum.Font.GothamMedium
+cfNameBox.TextSize = 12
+cfNameBox.ClearTextOnFocus = false
+cfNameBox.Parent = cfInputBar
+Instance.new("UICorner", cfNameBox).CornerRadius = UDim.new(0, 5)
+
+local cfSaveBtn = Instance.new("TextButton", cfInputBar)
+cfSaveBtn.Size = UDim2.new(0.33, 0, 1, 0)
+cfSaveBtn.Position = UDim2.new(0.67, 0, 0, 0)
+cfSaveBtn.BackgroundColor3 = Color3.fromRGB(0, 120, 60)
+cfSaveBtn.Text = "ZAPISZ JAKO"
+cfSaveBtn.TextColor3 = Color3.new(1, 1, 1)
+cfSaveBtn.Font = Enum.Font.GothamBold
+cfSaveBtn.TextSize = 11
+cfSaveBtn.Parent = cfInputBar
+Instance.new("UICorner", cfSaveBtn).CornerRadius = UDim.new(0, 5)
+
+local cfList = Instance.new("ScrollingFrame", cfPanel)
+cfList.Size = UDim2.new(1, -12, 1, -140)
+cfList.Position = UDim2.new(0, 6, 0, 78)
+cfList.BackgroundTransparency = 1
+cfList.BorderSizePixel = 0
+cfList.ScrollBarThickness = 3
+cfList.ScrollBarImageColor3 = Color3.fromRGB(180, 0, 0)
+cfList.CanvasSize = UDim2.new(0, 0, 0, 0)
+cfList.AutomaticCanvasSize = Enum.AutomaticSize.Y
+cfList.Parent = cfPanel
+local cfLayout = Instance.new("UIListLayout", cfList)
+cfLayout.Padding = UDim.new(0, 4)
+cfLayout.SortOrder = Enum.SortOrder.LayoutOrder
+
+local cfStatus = Instance.new("TextLabel", cfPanel)
+cfStatus.Size = UDim2.new(1, -12, 0, 20)
+cfStatus.Position = UDim2.new(0, 6, 1, -26)
+cfStatus.BackgroundTransparency = 1
+cfStatus.Text = "Kliknij nazwę aby wczytać"
+cfStatus.TextColor3 = Color3.fromRGB(180, 180, 200)
+cfStatus.Font = Enum.Font.GothamMedium
+cfStatus.TextSize = 11
+cfStatus.TextXAlignment = Enum.TextXAlignment.Left
+cfStatus.Parent = cfPanel
+
+local refreshGUI
+
+local function refreshConfigList()
+    for _, c in pairs(cfList:GetChildren()) do
+        if c:IsA("Frame") then c:Destroy() end
+    end
+    local names = listConfigs()
+    if #names == 0 then
+        cfStatus.Text = "Brak zapisanych configów"
+        return
+    end
+    cfStatus.Text = "Znaleziono: " .. #names
+    table.sort(names)
+    for _, name in ipairs(names) do
+        local row = Instance.new("Frame", cfList)
+        row.Size = UDim2.new(1, -4, 0, 30)
+        row.BackgroundColor3 = Color3.fromRGB(30, 30, 38)
+        row.BorderSizePixel = 0
+        Instance.new("UICorner", row).CornerRadius = UDim.new(0, 5)
+        local loadBtn = Instance.new("TextButton", row)
+        loadBtn.Size = UDim2.new(0.7, 0, 1, 0)
+        loadBtn.BackgroundTransparency = 1
+        loadBtn.Text = "  📂 " .. name
+        loadBtn.TextColor3 = Color3.fromRGB(220, 220, 230)
+        loadBtn.Font = Enum.Font.GothamMedium
+        loadBtn.TextSize = 12
+        loadBtn.TextXAlignment = Enum.TextXAlignment.Left
+        local delBtn = Instance.new("TextButton", row)
+        delBtn.Size = UDim2.new(0.28, 0, 1, 0)
+        delBtn.Position = UDim2.new(0.71, 0, 0, 0)
+        delBtn.BackgroundColor3 = Color3.fromRGB(140, 0, 0)
+        delBtn.Text = "USUŃ"
+        delBtn.TextColor3 = Color3.new(1, 1, 1)
+        delBtn.Font = Enum.Font.GothamBold
+        delBtn.TextSize = 11
+        Instance.new("UICorner", delBtn).CornerRadius = UDim.new(0, 5)
+        loadBtn.MouseButton1Click:Connect(function()
+            if loadConfigByName(name) then
+                if refreshGUI then refreshGUI() end
+                cfNameBox.Text = name
+                notify("Wczytano: " .. name, Color3.fromRGB(0, 140, 220))
+            else
+                notify("Błąd wczytywania", Color3.fromRGB(180, 60, 0))
+            end
+        end)
+        delBtn.MouseButton1Click:Connect(function()
+            if deleteConfigByName(name) then
+                notify("Usunięto: " .. name, Color3.fromRGB(200, 100, 0))
+                refreshConfigList()
+            else
+                notify("Nie udało się usunąć", Color3.fromRGB(180, 60, 0))
+            end
+        end)
+    end
+end
+
+cfSaveBtn.MouseButton1Click:Connect(function()
+    local name = cfNameBox.Text:gsub("%s+", "_")
+    if name == "" then
+        notify("Wpisz nazwę configu!", Color3.fromRGB(180, 60, 0))
+        return
+    end
+    if saveConfigAs(name) then
+        notify("Zapisano: " .. name, Color3.fromRGB(0, 180, 90))
+        refreshConfigList()
+    else
+        notify("Błąd zapisu", Color3.fromRGB(180, 60, 0))
+    end
+end)
+
+cfNameBox.FocusLost:Connect(function()
+    if cfNameBox.Text ~= "" then
+        cfNameBox.Text = cfNameBox.Text:gsub("%s+", "_")
+    end
+end)
+
+local function toggleConfigPanel()
+    cfPanel.Visible = not cfPanel.Visible
+    if cfPanel.Visible then refreshConfigList() end
+end
+
+local function showTab(name)
+    for _, child in pairs(scroll:GetChildren()) do
+        if child:IsA("GuiObject") and child:GetAttribute("Tab") then
+            child.Visible = (child:GetAttribute("Tab") == name)
+        end
+    end
+end
+local function makeTab(name)
+    local btn = Instance.new("TextButton", tabBar)
+    btn.Size = UDim2.new(0, 58, 1, 0)
+    btn.Text = name
+    btn.BackgroundColor3 = Color3.fromRGB(35, 35, 40)
+    btn.TextColor3 = Color3.fromRGB(200, 200, 210)
+    btn.Font = Enum.Font.GothamMedium
+    btn.TextSize = 11
+    btn.Parent = tabBar
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+    btn.MouseButton1Click:Connect(function()
+        showTab(name)
+        for _, b in pairs(tabBar:GetChildren()) do
+            if b:IsA("TextButton") then
+                TweenService:Create(b, TweenInfo.new(0.15), {
+                    BackgroundColor3 = (b == btn) and Color3.fromRGB(140, 0, 0) or Color3.fromRGB(35, 35, 40)
+                }):Play()
+            end
+        end
+    end)
+    return btn
+end
+
+local tabCombat  = makeTab("Combat")
+local tabMove    = makeTab("Move")
+local tabVisuals = makeTab("Visuals")
+local tabMisc    = makeTab("Misc")
+
+-- ============ WALK FLING (IY-style + toggle) ============
+local function StopWalkFling()
+    walkFlinging = false
+    if walkFlingThread and walkFlingThread.cancel then
+        pcall(function() walkFlingThread:cancel() end)
+    end
+    walkFlingThread = nil
+    -- ⚡ przywróć kolizje TYLKO jeśli WalkFling je wyłączył — NIE zmieniaj S.Noclip
+    if not walkFlingPrevNoclip then
+        local char = lp.Character
+        if char then
+            for part, was in pairs(originalCollisions) do
+                if part and part.Parent then part.CanCollide = was end
+            end
+            originalCollisions = {}
+        end
+    end
+end
+
+local function StartWalkFling()
+    if walkFlinging then return end
+    walkFlinging = true
+    walkFlingPrevNoclip = S.Noclip
+    if not walkFlingPrevNoclip then ToggleNoclip(true) end
+
+    walkFlingThread = trackLoop(task.spawn(function()
+        local power = math.clamp(S.WalkFlingPower, 100, 100000)
+        local lift  = math.clamp(S.WalkFlingLift, 0, 1)
+        local movel = 0.1
+
+        while walkFlinging do
+            local char = lp.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            if not root then
+                task.wait(0.1)
+                continue
+            end
+
+            -- ⚡ IY-style: mnożymy ISTNIEJĄCĄ prędkość
+            local vel = root.Velocity
+
+            -- faza 1: strzał
+            root.Velocity = vel * power + Vector3.new(0, lift, 0)
+            RunService.RenderStepped:Wait()
+            if not walkFlinging then break end
+
+            -- faza 2: przywrócenie
+            if root and root.Parent then
+                root.Velocity = vel
+            end
+            RunService.Stepped:Wait()
+            if not walkFlinging then break end
+
+            -- faza 3: małe drganie naprzemienne
+            if root and root.Parent then
+                root.Velocity = vel + Vector3.new(0, movel, 0)
+            end
+            movel = movel * -1
+
+            -- NaN check
+            local mag = root.Velocity.Magnitude
+            if mag ~= mag or mag == math.huge then
+                warn("[Supremacy] WalkFling: NaN/inf — zatrzymuję.")
+                break
+            end
+
+            RunService.Heartbeat:Wait()
+        end
+
+        -- ⚡ przywróć kolizje TYLKO jeśli WalkFling je wyłączył
+        if not walkFlingPrevNoclip then
+            local char = lp.Character
+            if char then
+                for part, was in pairs(originalCollisions) do
+                    if part and part.Parent then part.CanCollide = was end
+                end
+                originalCollisions = {}
+            end
+        end
+        walkFlinging = false
+    end))
+end
+
+local function ToggleWalkFling(state)
+    S.WalkFling = state
+    local btn = toggleButtons["WalkFling"]
+    if btn then
+        btn.Text = "  WALK FLING: " .. (state and "ON" or "OFF")
+        TweenService:Create(btn, TweenInfo.new(0.15), {
+            BackgroundColor3 = state and Color3.fromRGB(140, 0, 0) or Color3.fromRGB(35, 35, 40)
+        }):Play()
+    end
+    if state then StartWalkFling() else StopWalkFling() end
+    notify("WalkFling → " .. (state and "ON" or "OFF"),
+        state and Color3.fromRGB(0, 180, 90) or Color3.fromRGB(180, 60, 0))
+    saveConfig()
+end
+
+-- ============ KOMPONENTY ============
+local function AddToggle(name, var, tab)
+    local btn = Instance.new("TextButton", scroll)
+    btn:SetAttribute("Tab", tab or "Misc")
+    btn:SetAttribute("VarName", var)
+    btn:SetAttribute("BaseName", name)
+    btn.Size = UDim2.new(1, -4, 0, 30)
+    btn.Text = "  " .. name .. ": " .. (S[var] and "ON" or "OFF")
+    btn.BackgroundColor3 = S[var] and Color3.fromRGB(140, 0, 0) or Color3.fromRGB(35, 35, 40)
+    btn.TextColor3 = Color3.new(1, 1, 1)
+    btn.Font = Enum.Font.GothamMedium
+    btn.TextSize = 13
+    btn.TextXAlignment = Enum.TextXAlignment.Left
+    btn.Parent = scroll
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+    toggleButtons[var] = btn
+
+    btn.MouseButton1Click:Connect(function()
+        if var == "Noclip" then
+            ToggleNoclip(not S.Noclip)
+            notify("Noclip → " .. (S.Noclip and "ON" or "OFF"),
+                S.Noclip and Color3.fromRGB(0, 180, 90) or Color3.fromRGB(180, 60, 0))
+            saveConfig()
+            return
+        end
+        S[var] = not S[var]
+        btn.Text = "  " .. name .. ": " .. (S[var] and "ON" or "OFF")
+        TweenService:Create(btn, TweenInfo.new(0.15), {
+            BackgroundColor3 = S[var] and Color3.fromRGB(140, 0, 0) or Color3.fromRGB(35, 35, 40)
+        }):Play()
+        notify(name .. " → " .. (S[var] and "ON" or "OFF"),
+            S[var] and Color3.fromRGB(0, 180, 90) or Color3.fromRGB(180, 60, 0))
+
+        local char = lp.Character
+        local hum  = char and char:FindFirstChildOfClass("Humanoid")
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+
+        if var == "FastSpin" then
+            if hum then hum.AutoRotate = not S.FastSpin end
+            if S.FastSpin then applySpin(root) else removeSpin(root) end
+        end
+        if var == "JumpPowerEnabled" then applyJumpPower() end
+        if var == "SpeedEnabled" or var == "FixSpeed" then applySpeed() end
+        if var == "Aim" and not S.Aim then lockTarget = nil end
+        if var == "ESP" then UpdateESP() end
+        if var == "GodMode" and S.GodMode and hum then hum.Health = hum.MaxHealth end
+
+        if var == "WalkFling" then
+            if S.WalkFling then StartWalkFling() else StopWalkFling() end
+        end
+
+        saveConfig()
+    end)
+end
+
+local function AddSlider(name, var, minV, maxV, tab)
+    local default = S[var]
+    local container = Instance.new("Frame", scroll)
+    container:SetAttribute("Tab", tab or "Misc")
+    container.Size = UDim2.new(1, -4, 0, 46)
+    container.BackgroundColor3 = Color3.fromRGB(30, 30, 36)
+    container.BorderSizePixel = 0
+    container.Parent = scroll
+    Instance.new("UICorner", container).CornerRadius = UDim.new(0, 5)
+
+    local lbl = Instance.new("TextLabel", container)
+    lbl.Size = UDim2.new(1, -20, 0, 20)
+    lbl.Position = UDim2.new(0, 10, 0, 4)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = name .. ": " .. string.format("%.2f", default)
+    lbl.TextColor3 = Color3.fromRGB(220, 220, 230)
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 12
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = container
+
+    local bar = Instance.new("Frame", container)
+    bar.Size = UDim2.new(1, -20, 0, 8)
+    bar.Position = UDim2.new(0, 10, 0, 30)
+    bar.BackgroundColor3 = Color3.fromRGB(55, 55, 65)
+    bar.BorderSizePixel = 0
+    bar.Parent = container
+    Instance.new("UICorner", bar).CornerRadius = UDim.new(1, 0)
+
+    local fill = Instance.new("Frame", bar)
+    fill.Size = UDim2.new((default - minV) / (maxV - minV), 0, 1, 0)
+    fill.BackgroundColor3 = Color3.fromRGB(180, 0, 0)
+    fill.BorderSizePixel = 0
+    fill.Parent = bar
+    Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+
+    sliders[var] = { name = name, lbl = lbl, fill = fill, min = minV, max = maxV }
+
+    local draggingSlider = false
+    local function update(input)
+        local rel = math.clamp((input.Position.X - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1)
+        local val = minV + (maxV - minV) * rel
+        fill.Size = UDim2.new(rel, 0, 1, 0)
+        lbl.Text = name .. ": " .. string.format("%.2f", val)
+        S[var] = val
+    end
+    bar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then draggingSlider = true end
+    end)
+    track(UIS.InputChanged:Connect(function(input)
+        if draggingSlider and input.UserInputType == Enum.UserInputType.MouseMovement then
+            update(input)
+            if var == "JumpPower" and S.JumpPowerEnabled then applyJumpPower() end
+            if var == "WalkSpeed" and S.SpeedEnabled and not S.FixSpeed then applySpeed() end
+        end
+    end))
+    track(UIS.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            if draggingSlider then saveConfig() end
+            draggingSlider = false
+        end
+    end))
+end
+
+local function AddDropdown(name, var, options, tab, callback)
+    local container = Instance.new("Frame", scroll)
+    container:SetAttribute("Tab", tab or "Misc")
+    container.Size = UDim2.new(1, -4, 0, 30)
+    container.BackgroundColor3 = Color3.fromRGB(30, 30, 36)
+    container.BorderSizePixel = 0
+    container.Parent = scroll
+    Instance.new("UICorner", container).CornerRadius = UDim.new(0, 5)
+
+    local btn = Instance.new("TextButton", container)
+    btn.Size = UDim2.new(1, 0, 0, 30)
+    btn.BackgroundTransparency = 1
+    btn.Text = "  " .. name .. ": " .. S[var]
+    btn.TextColor3 = Color3.fromRGB(220, 220, 230)
+    btn.Font = Enum.Font.GothamMedium
+    btn.TextSize = 13
+    btn.TextXAlignment = Enum.TextXAlignment.Left
+    btn.Parent = container
+
+    local list = Instance.new("Frame", container)
+    list.Size = UDim2.new(1, 0, 0, 0)
+    list.Position = UDim2.new(0, 0, 0, 30)
+    list.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+    list.BorderSizePixel = 0
+    list.Parent = container
+    Instance.new("UICorner", list).CornerRadius = UDim.new(0, 5)
+    Instance.new("UIListLayout", list).Padding = UDim.new(0, 2)
+
+    local open = false
+    btn.MouseButton1Click:Connect(function()
+        open = not open
+        if open then
+            list.Size = UDim2.new(1, 0, 0, #options * 24)
+            container.Size = UDim2.new(1, -4, 0, 30 + #options * 24)
+        else
+            list.Size = UDim2.new(1, 0, 0, 0)
+            container.Size = UDim2.new(1, -4, 0, 30)
+        end
+    end)
+    for _, opt in ipairs(options) do
+        local optBtn = Instance.new("TextButton", list)
+        optBtn.Size = UDim2.new(1, -4, 0, 22)
+        optBtn.Position = UDim2.new(0, 2, 0, 0)
+        optBtn.BackgroundColor3 = Color3.fromRGB(40, 40, 48)
+        optBtn.Text = opt
+        optBtn.TextColor3 = Color3.fromRGB(200, 200, 210)
+        optBtn.Font = Enum.Font.Gotham
+        optBtn.TextSize = 12
+        Instance.new("UICorner", optBtn).CornerRadius = UDim.new(0, 4)
+        optBtn.MouseButton1Click:Connect(function()
+            S[var] = opt
+            btn.Text = "  " .. name .. ": " .. S[var]
+            open = false
+            list.Size = UDim2.new(1, 0, 0, 0)
+            container.Size = UDim2.new(1, -4, 0, 30)
+            if callback then callback(opt) end
+            saveConfig()
+        end)
+    end
+end
+
+-- ============ OPCJE ============
+AddToggle("AIMBOT (Q)", "Aim", "Combat")
+AddToggle("HARD LOCK", "HardLock", "Combat")
+AddToggle("AUTO-SHOOT", "AutoShoot", "Combat")
+AddToggle("TEAM CHECK", "TeamCheck", "Combat")
+AddToggle("WALL CHECK", "WallCheck", "Combat")
+AddToggle("AUTO TP (HEAD)", "AutoTP", "Combat")
+AddToggle("TARGET LOCK LINE", "TargetLock", "Combat")
+AddToggle("FOV CIRCLE", "FOVCircle", "Combat")
+AddSlider("FOV", "FOV", 30, 600, "Combat")
+AddSlider("SMOOTHNESS", "AimSmoothness", 0.05, 0.95, "Combat")
+
+AddToggle("GOD MODE", "GodMode", "Move")
+AddToggle("NOCLIP (P)", "Noclip", "Move")
+AddToggle("FLY", "Fly", "Move")
+AddToggle("ANTI-AIM SPIN", "FastSpin", "Move")
+AddToggle("INF JUMP", "InfJ", "Move")
+AddToggle("SPEED", "SpeedEnabled", "Move")
+AddToggle("FIX SPEED", "FixSpeed", "Move")
+AddSlider("WALKSPEED", "WalkSpeed", 16, 300, "Move")
+AddSlider("FLYSPEED", "FlySpeed", 16, 300, "Move")
+AddToggle("JUMP POWER", "JumpPowerEnabled", "Move")
+AddSlider("JUMP POWER", "JumpPower", 50, 500, "Move")
+
+AddToggle("ESP", "ESP", "Visuals")
+AddToggle("ESP - NAME", "ESPName", "Visuals")
+AddToggle("ESP - DISTANCE", "ESPDistance", "Visuals")
+AddToggle("ESP - TEAM COLOR", "ESPTeamColor", "Visuals")
+
+AddToggle("CLICK TP (CTRL+LMB)", "ClickTP", "Misc")
+AddToggle("ANTI-FLING", "AntiFling", "Misc")
+AddDropdown("ANTI-FLING MODE", "AntiFlingMode", {"Guard", "Velocity", "CFrame", "Hybrid"}, "Misc", function(val)
+    notify("Anti-Fling Mode: " .. val, Color3.fromRGB(0, 140, 220))
+end)
+AddToggle("WALK FLING", "WalkFling", "Misc")
+AddSlider("WALK FLING POWER", "WalkFlingPower", 1000, 50000, "Misc")
+AddSlider("WALK FLING LIFT", "WalkFlingLift", 0, 1, "Misc")
+
+showTab("Combat")
+tabCombat.BackgroundColor3 = Color3.fromRGB(140, 0, 0)
+
+refreshGUI = function()
+    for _, btn in pairs(toggleButtons) do
+        local var = btn:GetAttribute("VarName")
+        local baseName = btn:GetAttribute("BaseName") or var
+        if var and S[var] ~= nil then
+            btn.Text = "  " .. baseName .. ": " .. (S[var] and "ON" or "OFF")
+            btn.BackgroundColor3 = S[var] and Color3.fromRGB(140, 0, 0) or Color3.fromRGB(35, 35, 40)
+        end
+    end
+    for var, data in pairs(sliders) do
+        local val = S[var]
+        if val then
+            local rel = math.clamp((val - data.min) / (data.max - data.min), 0, 1)
+            data.fill.Size = UDim2.new(rel, 0, 1, 0)
+            data.lbl.Text = data.name .. ": " .. string.format("%.2f", val)
+        end
+    end
+    if S.ESP then UpdateESP() else ClearAllESP() end
+    if S.WalkFling then
+        if not walkFlinging then StartWalkFling() end
+    else
+        if walkFlinging then StopWalkFling() end
+    end
+end
+
+local toggleTPPanel = function() end
+
+makeConfigBtn("SAVE", Color3.fromRGB(0, 120, 60), function()
+    saveConfig()
+    notify("Ostatni stan zapisany ✔", Color3.fromRGB(0, 180, 90))
+end)
+makeConfigBtn("CONFIGS", Color3.fromRGB(0, 80, 140), function()
+    toggleConfigPanel()
+end)
+makeConfigBtn("LAST", Color3.fromRGB(80, 80, 140), function()
+    if loadConfig() then
+        refreshGUI()
+        notify("Ostatni config wczytany ✔", Color3.fromRGB(0, 140, 220))
+    else
+        notify("Brak ostatniego configu ✖", Color3.fromRGB(180, 60, 0))
+    end
+end)
+makeConfigBtn("TP", Color3.fromRGB(140, 60, 0), function()
+    toggleTPPanel()
+end)
+
+-- ============ KEYBINDS (bez Ctrl+J) ============
+local function toggleAim()
+    S.Aim = not S.Aim
+    local btn = toggleButtons["Aim"]
+    if btn then
+        btn.Text = "  AIMBOT (Q): " .. (S.Aim and "ON" or "OFF")
+        TweenService:Create(btn, TweenInfo.new(0.15), {
+            BackgroundColor3 = S.Aim and Color3.fromRGB(140, 0, 0) or Color3.fromRGB(35, 35, 40)
+        }):Play()
+    end
+    if not S.Aim then lockTarget = nil end
+    notify("Aimbot " .. (S.Aim and "ON" or "OFF"),
+        S.Aim and Color3.fromRGB(0, 180, 90) or Color3.fromRGB(180, 60, 0))
+    saveConfig()
+end
+
+track(UIS.InputBegan:Connect(function(i, g)
+    if g then return end
+    if i.KeyCode == Enum.KeyCode.Q then toggleAim() end
+    if i.KeyCode == Enum.KeyCode.G and UIS:IsKeyDown(Enum.KeyCode.LeftControl) then
+        if main then main.Visible = not main.Visible end
+        if cfPanel then cfPanel.Visible = false end
+        if tpPanel then tpPanel.Visible = false end
+    end
+    if i.KeyCode == Enum.KeyCode.P then
+        ToggleNoclip(not S.Noclip)
+        notify("Noclip " .. (S.Noclip and "ON" or "OFF"),
+            S.Noclip and Color3.fromRGB(0, 180, 90) or Color3.fromRGB(180, 60, 0))
+        saveConfig()
+    end
+    if i.UserInputType == Enum.UserInputType.MouseButton1 and S.ClickTP and UIS:IsKeyDown(Enum.KeyCode.LeftControl) then
+        local char = lp.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if root and mouse.Hit then
+            root.CFrame = CFrame.new(mouse.Hit.Position + Vector3.new(0, 3, 0))
+        end
+    end
+end))
+
+track(UIS.JumpRequest:Connect(function()
+    if S.InfJ and lp.Character then
+        local hum = lp.Character:FindFirstChildOfClass("Humanoid")
+        if hum then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
+    end
+end))
+
+local function isValidTargetChar(char)
+    if not char or not char.Parent then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    local player = Players:GetPlayerFromCharacter(char)
+    if not player then return false end
+    if S.TeamCheck and player.Team ~= nil and player.Team == lp.Team then return false end
+    return true
+end
+
+local function findNewTarget()
+    local best, dist = nil, S.FOV
+    local mouseLoc = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
+    local now = tick()
+    for _, p in pairs(Players:GetPlayers()) do
+        if p ~= lp and p.Character then
+            if isValidTargetChar(p.Character) then
+                local rootPart = p.Character:FindFirstChild("HumanoidRootPart")
+                local head = p.Character:FindFirstChild("Head")
+                if rootPart and head then
+                    local pos, vis = cam:WorldToViewportPoint(rootPart.Position)
+                    if vis then
+                        local mDist = (Vector2.new(pos.X, pos.Y) - mouseLoc).Magnitude
+                        if mDist < dist then
+                            local pass = true
+                            if S.WallCheck then
+                                rayCheckParams.FilterDescendantsInstances = { lp.Character, cam }
+                                local r = workspace:Raycast(cam.CFrame.Position, rootPart.Position - cam.CFrame.Position, rayCheckParams)
+                                pass = (r == nil) or r.Instance:IsDescendantOf(p.Character)
+                            end
+                            if pass then
+                                if not velocityBuffers[p] then velocityBuffers[p] = {} end
+                                local buf = velocityBuffers[p]
+                                table.insert(buf, {v = rootPart.AssemblyLinearVelocity, t = now})
+                                while #buf > 3 do table.remove(buf, 1) end
+                                local avgVel = Vector3.zero
+                                if #buf > 0 then
+                                    for _, entry in ipairs(buf) do avgVel = avgVel + entry.v end
+                                    avgVel = avgVel / #buf
+                                end
+                                dist = mDist
+                                best = { part = rootPart, head = head, player = p, velocity = avgVel }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+trackLoop(task.spawn(function()
+    while task.wait(0.03) do
+        if S.Aim then
+            if S.HardLock then
+                if not lockTarget or not lockTarget.part or not lockTarget.part.Parent then
+                    lockTarget = findNewTarget()
+                end
+            else
+                lockTarget = findNewTarget()
+            end
+        else
+            lockTarget = nil
+        end
+    end
+end))
+
+trackLoop(task.spawn(function()
+    while task.wait() do
+        if S.AutoShoot and S.Aim and lockTarget and lockTarget.part and lockTarget.part.Parent then
+            local hum = lockTarget.player.Character and lockTarget.player.Character:FindFirstChildOfClass("Humanoid")
+            if hum and hum.Health > 0 then
+                if mouse1press and mouse1release then
+                    mouse1press()
+                    task.wait(0.01)
+                    mouse1release()
+                elseif mouse1click then
+                    mouse1click()
+                end
+                task.wait(0.06)
+            end
+        end
+    end
+end))
+
+trackLoop(task.spawn(function()
+    while task.wait(0.5) do
+        if S.ESP then
+            UpdateESP()
+            updateESPText()
+        end
+    end
+end))
+
+if hasDrawing then ensureDrawings() end
+
+track(RunService.RenderStepped:Connect(function(dt)
+    if hasDrawing and fovCircle then
+        fovCircle.Visible = S.FOVCircle and S.Aim
+        fovCircle.Radius = S.FOV
+        fovCircle.Position = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
+    end
+    if S.Aim and lockTarget and lockTarget.part and lockTarget.part.Parent then
+        local predicted = lockTarget.part.Position
+        local goal = CFrame.lookAt(cam.CFrame.Position, predicted)
+        cam.CFrame = cam.CFrame:Lerp(goal, 1 - S.AimSmoothness)
+        if hasDrawing and lockLine and S.TargetLock then
+            local scr, on = cam:WorldToViewportPoint(predicted)
+            if on then
+                lockLine.From = UIS:GetMouseLocation()
+                lockLine.To = Vector2.new(scr.X, scr.Y)
+                lockLine.Visible = true
+            else
+                lockLine.Visible = false
+            end
+        end
+    else
+        if lockLine then lockLine.Visible = false end
+    end
+end))
+
+-- ============ HEARTBEAT ============
+track(RunService.Heartbeat:Connect(function(dt)
+    local char = lp.Character
+    if not char then return end
+
+    if not cachedRoot or cachedRoot.Parent ~= char then
+        cachedRoot = char:FindFirstChild("HumanoidRootPart")
+    end
+    if not cachedHum or cachedHum.Parent ~= char then
+        cachedHum = char:FindFirstChildOfClass("Humanoid")
+    end
+    local root = cachedRoot
+    local hum  = cachedHum
+    if not root or not hum then return end
+
+    -- Noclip co 0.25s
+    if tick() - lastNoclipCheck > 0.25 then
+        lastNoclipCheck = tick()
+        if S.Noclip then
+            for _, v in pairs(char:GetChildren()) do
+                if v:IsA("BasePart") then
+                    if originalCollisions[v] == nil then
+                        originalCollisions[v] = v.CanCollide
+                    end
+                    v.CanCollide = false
+                end
+            end
+        else
+            if next(originalCollisions) ~= nil then
+                for part, was in pairs(originalCollisions) do
+                    if part and part.Parent then part.CanCollide = was end
+                end
+                originalCollisions = {}
+            end
+        end
+    end
+
+    if S.FastSpin then
+        if lockTarget and S.Aim then
+            hum.AutoRotate = true
+            removeSpin(root)
+        else
+            hum.AutoRotate = false
+            if not root:FindFirstChild("PhysicsSpinning") then applySpin(root) end
+        end
+    end
+
+    if S.AutoTP and lockTarget and S.Aim and lockTarget.part then
+        root.CFrame = lockTarget.part.CFrame * CFrame.new(0, 5, 0)
+        root.AssemblyLinearVelocity = Vector3.zero
+    else
+        local flyVel = root:FindFirstChild("FlyVelocityForce")
+        if S.Fly then
+            if not flyVel then
+                flyVel = Instance.new("BodyVelocity")
+                flyVel.Name = "FlyVelocityForce"
+                flyVel.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+                flyVel.Velocity = Vector3.zero
+                flyVel.Parent = root
+            end
+            hum.PlatformStand = true
+            local fv = Vector3.zero
+            if UIS:IsKeyDown(Enum.KeyCode.W) then fv = fv + cam.CFrame.LookVector end
+            if UIS:IsKeyDown(Enum.KeyCode.S) then fv = fv - cam.CFrame.LookVector end
+            if UIS:IsKeyDown(Enum.KeyCode.A) then fv = fv - cam.CFrame.RightVector end
+            if UIS:IsKeyDown(Enum.KeyCode.D) then fv = fv + cam.CFrame.RightVector end
+            if UIS:IsKeyDown(Enum.KeyCode.Space) then fv = fv + Vector3.new(0, 1, 0) end
+            if UIS:IsKeyDown(Enum.KeyCode.LeftControl) then fv = fv - Vector3.new(0, 1, 0) end
+            flyVel.Velocity = (fv.Magnitude > 0) and (fv.Unit * S.FlySpeed) or Vector3.zero
+        else
+            if flyVel then flyVel:Destroy() end
+            if hum.PlatformStand then hum.PlatformStand = false end
+            if S.SpeedEnabled and S.FixSpeed and hum.MoveDirection.Magnitude > 0 then
+                root.CFrame = root.CFrame + (hum.MoveDirection * (S.WalkSpeed * dt))
+            end
+        end
+    end
+
+    if S.GodMode and hum.Health > 0 and hum.Health < hum.MaxHealth then
+        hum.Health = hum.MaxHealth
+    end
+
+    -- ⚡ Anti-Fling — wyłączony podczas WalkFling i Fly
+    if S.AntiFling and not S.Fly and not walkFlinging then
+        local speed = root.AssemblyLinearVelocity.Magnitude
+        if speed ~= speed then speed = math.huge end
+
+        if S.AntiFlingMode == "Guard" then
+            if speed > 250 then
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.RotVelocity = Vector3.zero
+                if lastGoodPos then
+                    root.CFrame = CFrame.new(lastGoodPos)
+                end
+            else
+                lastGoodPos = root.Position
+                lastGoodVel = root.AssemblyLinearVelocity
+            end
+        elseif S.AntiFlingMode == "Velocity" then
+            if speed > 250 then
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.RotVelocity = Vector3.zero
+            else
+                lastValidPos = root.Position
+            end
+        elseif S.AntiFlingMode == "CFrame" then
+            if speed > 250 then
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.RotVelocity = Vector3.zero
+                if lastValidPos then root.CFrame = CFrame.new(lastValidPos) end
+            else
+                lastValidPos = root.Position
+            end
+        elseif S.AntiFlingMode == "Hybrid" then
+            if speed > 1000 then
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.RotVelocity = Vector3.zero
+                if lastValidPos then root.CFrame = CFrame.new(lastValidPos) end
+            elseif speed > 250 then
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.RotVelocity = Vector3.zero
+            else
+                lastValidPos = root.Position
+            end
+        end
+    end
+end))
+
+-- ============ RESPAWN (poprawiony) ============
+if lp.Character then
+    setupGodMode(lp.Character)
+    if S.JumpPowerEnabled then task.wait(0.1) applyJumpPower() end
+    if S.SpeedEnabled then task.wait(0.1) applySpeed() end
+end
+
+track(lp.CharacterAdded:Connect(function(char)
+    -- ⚡ STOP WalkFling (przywraca kolizje, NIE zmienia S.Noclip)
+    StopWalkFling()
+
+    -- ⚡ RESET cache
+    originalCollisions = {}
+    lockTarget = nil
+    cachedRoot = nil
+    cachedHum = nil
+    lastValidPos = nil
+    lastGoodPos = nil
+    lastGoodVel = Vector3.zero
+    lastNoclipCheck = 0
+    originalJumpPower = nil
+    originalJumpHeight = nil
+    originalUseJumpPower = nil
+    originalWalkSpeed = nil
+    velocityBuffers = {}
+
+    -- ⚡ CZEKAJ na Humanoid i RootPart (bez timeoutu)
+    local hum = char:WaitForChild("Humanoid", 10)
+    local root = char:WaitForChild("HumanoidRootPart", 10)
+
+    -- ⚡ GodMode
+    setupGodMode(char)
+
+    -- ⚡ JumpPower
+    if S.JumpPowerEnabled then
+        task.wait(0.1)
+        applyJumpPower()
+    end
+
+    -- ⚡ Speed
+    if S.SpeedEnabled then
+        task.wait(0.1)
+        applySpeed()
+    end
+
+    -- ⚡ FastSpin (przywróć)
+    if S.FastSpin and hum and root then
+        hum.AutoRotate = false
+        applySpin(root)
+    end
+
+    -- ⚡ Fly (przywróć PlatformStand — Heartbeat odtworzy BodyVelocity)
+    if S.Fly and hum then
+        hum.PlatformStand = true
+    end
+
+    -- ⚡ ESP
+    task.wait(0.1)
+    UpdateESP()
+
+    -- ⚡ Noclip (przywróć)
+    if S.Noclip then
+        task.wait(0.5)
+        local newChar = lp.Character
+        if newChar then
+            for _, v in pairs(newChar:GetDescendants()) do
+                if v:IsA("BasePart") then
+                    if originalCollisions[v] == nil then
+                        originalCollisions[v] = v.CanCollide
+                    end
+                    v.CanCollide = false
+                end
+            end
+        end
+    end
+
+    -- ⚡ AntiFling: zainicjalizuj lastGoodPos po wylądowaniu
+    task.wait(1)
+    if lp.Character then
+        local newRoot = lp.Character:FindFirstChild("HumanoidRootPart")
+        if newRoot then
+            lastGoodPos = newRoot.Position
+        end
+    end
+
+    -- ⚡ WalkFling (przywróć)
+    if S.WalkFling and not walkFlinging then
+        task.wait(0.5)
+        StartWalkFling()
+    end
+end))
+
+local function onPlayerAdded(p)
+    if p == lp then return end
+    p.CharacterAdded:Connect(function()
+        task.wait(0.1)
+        if S.ESP then buildESPFor(p) end
+    end)
+    p.CharacterRemoving:Connect(function() clearESPFor(p) end)
+    if p.Character and S.ESP then buildESPFor(p) end
+end
+local function onPlayerRemoving(p)
+    clearESPFor(p)
+    velocityBuffers[p] = nil
+end
+for _, p in ipairs(Players:GetPlayers()) do onPlayerAdded(p) end
+track(Players.PlayerAdded:Connect(onPlayerAdded))
+track(Players.PlayerRemoving:Connect(onPlayerRemoving))
+
+task.defer(function()
+    if loadConfig() then
+        refreshGUI()
+        notify("Auto-loaded config ✔", Color3.fromRGB(0, 140, 220))
+    end
+end)
+
+-- ============ PANEL TP ============
+tpPanel = Instance.new("Frame", sg)
+tpPanel.Name = "TPPanel"
+tpPanel.Size = UDim2.new(0, 220, 0, 360)
+tpPanel.Position = UDim2.new(0.08, 560, 0.15, 0)
+tpPanel.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+tpPanel.Visible = false
+tpPanel.Active = false
+tpPanel.Draggable = false
+tpPanel.ZIndex = 100
+Instance.new("UICorner", tpPanel).CornerRadius = UDim.new(0, 10)
+local tpStroke = Instance.new("UIStroke", tpPanel)
+tpStroke.Color = Color3.fromRGB(90, 0, 0)
+tpStroke.Thickness = 1
+
+local tpTitle = Instance.new("TextLabel", tpPanel)
+tpTitle.Size = UDim2.new(1, 0, 0, 36)
+tpTitle.Text = "  🎯 TELEPORT DO GRACZY"
+tpTitle.TextColor3 = Color3.new(1, 1, 1)
+tpTitle.BackgroundColor3 = Color3.fromRGB(45, 0, 0)
+tpTitle.Font = Enum.Font.GothamBold
+tpTitle.TextSize = 13
+tpTitle.TextXAlignment = Enum.TextXAlignment.Left
+tpTitle.Parent = tpPanel
+Instance.new("UICorner", tpTitle).CornerRadius = UDim.new(0, 10)
+tpTitle.Active = true
+
+do
+    local dr, ds, sp
+    tpTitle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+            dr = true; ds = input.Position; sp = tpPanel.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dr = false end
+            end)
+        end
+    end)
+    track(UIS.InputChanged:Connect(function(input)
+        if not dr then return end
+        if input.UserInputType == Enum.UserInputType.MouseMovement
+        or input.UserInputType == Enum.UserInputType.Touch then
+            local d = input.Position - ds
+            tpPanel.Position = UDim2.new(sp.X.Scale, sp.X.Offset + d.X, sp.Y.Scale, sp.Y.Offset + d.Y)
+        end
+    end))
+    track(UIS.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then dr = false end
+    end))
+end
+
+local tpList = Instance.new("ScrollingFrame", tpPanel)
+tpList.Size = UDim2.new(1, -12, 1, -48)
+tpList.Position = UDim2.new(0, 6, 0, 42)
+tpList.BackgroundTransparency = 1
+tpList.BorderSizePixel = 0
+tpList.ScrollBarThickness = 3
+tpList.ScrollBarImageColor3 = Color3.fromRGB(180, 0, 0)
+tpList.CanvasSize = UDim2.new(0, 0, 0, 0)
+tpList.AutomaticCanvasSize = Enum.AutomaticSize.Y
+tpList.Parent = tpPanel
+local tpLayout = Instance.new("UIListLayout", tpList)
+tpLayout.Padding = UDim.new(0, 4)
+tpLayout.SortOrder = Enum.SortOrder.LayoutOrder
+
+local function tpToPlayer(target)
+    local char = lp.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local tChar = target.Character
+    local tRoot = tChar and tChar:FindFirstChild("HumanoidRootPart")
+    if root and tRoot then
+        root.CFrame = tRoot.CFrame * CFrame.new(0, 3, 0)
+        root.AssemblyLinearVelocity = Vector3.zero
+        notify("TP do: " .. target.Name, Color3.fromRGB(0, 140, 220))
+    else
+        notify("Nie można TP do: " .. target.Name, Color3.fromRGB(180, 60, 0))
+    end
+end
+local function refreshTPList()
+    for _, c in pairs(tpList:GetChildren()) do
+        if c:IsA("TextButton") then c:Destroy() end
+    end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= lp then
+            local btn = Instance.new("TextButton", tpList)
+            btn.Size = UDim2.new(1, -4, 0, 28)
+            btn.BackgroundColor3 = Color3.fromRGB(35, 35, 42)
+            btn.Text = "  🎯 " .. p.Name
+            btn.TextColor3 = Color3.fromRGB(220, 220, 230)
+            btn.Font = Enum.Font.GothamMedium
+            btn.TextSize = 12
+            btn.TextXAlignment = Enum.TextXAlignment.Left
+            Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+            btn.MouseButton1Click:Connect(function() tpToPlayer(p) end)
+        end
+    end
+end
+toggleTPPanel = function()
+    tpPanel.Visible = not tpPanel.Visible
+    if tpPanel.Visible then refreshTPList() end
+end
+trackLoop(task.spawn(function()
+    while task.wait(1) do
+        if tpPanel.Visible then refreshTPList() end
+    end
+end))
+
+-- ============ UKRYTY ANTI-KICK ============
+task.spawn(function()
+    if not hookmetamethod or not hookfunction or not getnamecallmethod or not checkcaller then
+        warn("[Supremacy] Executor nie wspiera hooków. Anti-Kick nie został załadowany.")
+        return
+    end
+    local oldNamecall
+    oldNamecall = hookmetamethod(game, "__namecall", function(...)
+        local method = getnamecallmethod()
+        if method == "Kick" and select(1, ...) == lp then
+            if not checkcaller() then
+                warn("[Supremacy] Zablokowano próbę Client-Kicka!")
+                return nil
+            end
+        end
+        return oldNamecall(...)
+    end)
+    if hookfunction then
+        local oldKick = lp.Kick
+        hookfunction(lp.Kick, function(self, ...)
+            if self == lp and not checkcaller() then
+                warn("[Supremacy] Zablokowano bezpośrednią próbę Kicka!")
+                return nil
+            end
+            return oldKick(self, ...)
+        end)
+    end
+end)
+
+notify("Supremacy V60 załadowany ✔", Color3.fromRGB(0, 180, 90))
+print("[Supremacy V60] GUI gotowe.")
