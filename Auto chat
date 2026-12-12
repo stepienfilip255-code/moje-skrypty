@@ -1,0 +1,474 @@
+-- made by TacoLose (Revised: safe path resolver + fixed log + efficient loop)
+-- Fitur: Auto Chat Public, Minimize ke Floating Button, GUI Tidak Hilang Saat Respawn
+
+local Players = game:GetService("Players")
+local lp = Players.LocalPlayer
+
+-- Anti-duplikat
+local existingGui = lp.PlayerGui:FindFirstChild("AutoChatPublic")
+if existingGui then
+    return
+end
+
+local uis = game:GetService("UserInputService")
+local rep = game:GetService("ReplicatedStorage")
+local tcs = game:GetService("TextChatService")
+
+-- ============================================================
+-- GUI
+-- ============================================================
+local gui = Instance.new("ScreenGui")
+gui.Name = "AutoChatPublic"
+gui.Parent = lp.PlayerGui
+gui.ResetOnSpawn = false
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainFrame"
+mainFrame.Size = UDim2.new(0, 380, 0, 300)
+mainFrame.Position = UDim2.new(0, 10, 0, 10)
+mainFrame.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+mainFrame.BackgroundTransparency = 0.1
+mainFrame.BorderSizePixel = 0
+mainFrame.Active = true
+mainFrame.Parent = gui
+
+Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 8)
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Size = UDim2.new(1, -30, 0, 30)
+titleLabel.BackgroundTransparency = 1
+titleLabel.Text = "AUTO CHAT PUBLIC"
+titleLabel.TextColor3 = Color3.fromRGB(100, 200, 255)
+titleLabel.TextSize = 16
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.TextXAlignment = Enum.TextXAlignment.Center
+titleLabel.Parent = mainFrame
+
+local minBtn = Instance.new("TextButton")
+minBtn.Name = "MinimizeButton"
+minBtn.Size = UDim2.new(0, 25, 0, 25)
+minBtn.Position = UDim2.new(1, -28, 0, 3)
+minBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 50)
+minBtn.Text = "−"
+minBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+minBtn.TextSize = 20
+minBtn.Font = Enum.Font.GothamBold
+minBtn.Parent = mainFrame
+Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 4)
+
+local openBtn = Instance.new("TextButton")
+openBtn.Name = "OpenButton"
+openBtn.Size = UDim2.new(0, 40, 0, 40)
+openBtn.Position = mainFrame.Position
+openBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 50)
+openBtn.Text = "+"
+openBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+openBtn.TextSize = 24
+openBtn.Font = Enum.Font.GothamBold
+openBtn.Visible = false
+openBtn.Parent = gui
+Instance.new("UICorner", openBtn).CornerRadius = UDim.new(0, 12)
+
+-- Message
+local ml = Instance.new("TextLabel")
+ml.Size = UDim2.new(0.3, 0, 0, 25)
+ml.Position = UDim2.new(0.05, 0, 0.18, 0)
+ml.BackgroundTransparency = 1
+ml.Text = "Message:"
+ml.TextColor3 = Color3.fromRGB(200, 200, 200)
+ml.TextSize = 13
+ml.Font = Enum.Font.Gotham
+ml.TextXAlignment = Enum.TextXAlignment.Left
+ml.Parent = mainFrame
+
+local mb = Instance.new("TextBox")
+mb.Name = "MessageBox"
+mb.Size = UDim2.new(0.6, 0, 0, 25)
+mb.Position = UDim2.new(0.35, 0, 0.18, 0)
+mb.BackgroundColor3 = Color3.fromRGB(45, 45, 50)
+mb.Text = "Hello!"
+mb.TextColor3 = Color3.fromRGB(255, 255, 255)
+mb.TextSize = 13
+mb.Font = Enum.Font.Gotham
+mb.PlaceholderText = "Enter message"
+mb.Parent = mainFrame
+Instance.new("UICorner", mb).CornerRadius = UDim.new(0, 4)
+
+-- Interval
+local il = Instance.new("TextLabel")
+il.Size = UDim2.new(0.3, 0, 0, 25)
+il.Position = UDim2.new(0.05, 0, 0.32, 0)
+il.BackgroundTransparency = 1
+il.Text = "Interval (s):"
+il.TextColor3 = Color3.fromRGB(200, 200, 200)
+il.TextSize = 13
+il.Font = Enum.Font.Gotham
+il.TextXAlignment = Enum.TextXAlignment.Left
+il.Parent = mainFrame
+
+local ib = Instance.new("TextBox")
+ib.Name = "IntervalBox"
+ib.Size = UDim2.new(0.25, 0, 0, 25)
+ib.Position = UDim2.new(0.35, 0, 0.32, 0)
+ib.BackgroundColor3 = Color3.fromRGB(45, 45, 50)
+ib.Text = "5"
+ib.TextColor3 = Color3.fromRGB(255, 255, 255)
+ib.TextSize = 13
+ib.Font = Enum.Font.Gotham
+ib.PlaceholderText = "seconds"
+ib.Parent = mainFrame
+Instance.new("UICorner", ib).CornerRadius = UDim.new(0, 4)
+
+-- Method
+local mlabel = Instance.new("TextLabel")
+mlabel.Size = UDim2.new(0.3, 0, 0, 25)
+mlabel.Position = UDim2.new(0.05, 0, 0.46, 0)
+mlabel.BackgroundTransparency = 1
+mlabel.Text = "Method:"
+mlabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+mlabel.TextSize = 13
+mlabel.Font = Enum.Font.Gotham
+mlabel.TextXAlignment = Enum.TextXAlignment.Left
+mlabel.Parent = mainFrame
+
+local mbox = Instance.new("TextBox")
+mbox.Name = "MethodBox"
+mbox.Size = UDim2.new(0.6, 0, 0, 25)
+mbox.Position = UDim2.new(0.35, 0, 0.46, 0)
+mbox.BackgroundColor3 = Color3.fromRGB(45, 45, 50)
+mbox.Text = "Auto"
+mbox.TextColor3 = Color3.fromRGB(255, 255, 255)
+mbox.TextSize = 12
+mbox.Font = Enum.Font.Gotham
+mbox.PlaceholderText = "Auto / TextChat / Legacy"
+mbox.Parent = mainFrame
+Instance.new("UICorner", mbox).CornerRadius = UDim.new(0, 4)
+
+-- Remote Path
+local rlabel = Instance.new("TextLabel")
+rlabel.Size = UDim2.new(0.3, 0, 0, 25)
+rlabel.Position = UDim2.new(0.05, 0, 0.6, 0)
+rlabel.BackgroundTransparency = 1
+rlabel.Text = "Remote Path:"
+rlabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+rlabel.TextSize = 12
+rlabel.Font = Enum.Font.Gotham
+rlabel.TextXAlignment = Enum.TextXAlignment.Left
+rlabel.Parent = mainFrame
+
+local rbox = Instance.new("TextBox")
+rbox.Name = "RemoteBox"
+rbox.Size = UDim2.new(0.6, 0, 0, 22)
+rbox.Position = UDim2.new(0.35, 0, 0.6, 0)
+rbox.BackgroundColor3 = Color3.fromRGB(45, 45, 50)
+rbox.Text = "auto"
+rbox.TextColor3 = Color3.fromRGB(200, 200, 200)
+rbox.TextSize = 11
+rbox.Font = Enum.Font.Gotham
+rbox.PlaceholderText = "auto / game.ReplicatedStorage.Folder.Remote"
+rbox.Parent = mainFrame
+Instance.new("UICorner", rbox).CornerRadius = UDim.new(0, 4)
+
+-- Status
+local sl = Instance.new("TextLabel")
+sl.Name = "StatusLabel"
+sl.Size = UDim2.new(1, 0, 0, 35)
+sl.Position = UDim2.new(0, 0, 0, 0.73)
+sl.BackgroundTransparency = 1
+sl.Text = "Status: OFF | Method: Auto"
+sl.TextColor3 = Color3.fromRGB(255, 150, 50)
+sl.TextSize = 10
+sl.Font = Enum.Font.Gotham
+sl.TextXAlignment = Enum.TextXAlignment.Center
+sl.TextWrapped = true
+sl.Parent = mainFrame
+
+-- Debug frame
+local df = Instance.new("Frame")
+df.Size = UDim2.new(1, -10, 0, 55)
+df.Position = UDim2.new(0, 5, 0, 220)
+df.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+df.BackgroundTransparency = 0.3
+df.Parent = mainFrame
+Instance.new("UICorner", df).CornerRadius = UDim.new(0, 4)
+
+local dt = Instance.new("TextLabel")
+dt.Name = "DebugText"
+dt.Size = UDim2.new(1, -10, 1, -5)
+dt.Position = UDim2.new(0, 5, 0, 2)
+dt.BackgroundTransparency = 1
+dt.Text = "Debug: Ready"
+dt.TextColor3 = Color3.fromRGB(150, 150, 150)
+dt.TextSize = 9
+dt.Font = Enum.Font.Gotham
+dt.TextXAlignment = Enum.TextXAlignment.Left
+dt.TextYAlignment = Enum.TextYAlignment.Top
+dt.TextWrapped = true
+dt.Parent = df
+
+-- Toggle button
+local btn = Instance.new("TextButton")
+btn.Name = "ToggleButton"
+btn.Size = UDim2.new(0.3, 0, 0, 28)
+btn.Position = UDim2.new(0.35, 0, 0.88, 0)
+btn.BackgroundColor3 = Color3.fromRGB(45, 45, 50)
+btn.Text = "START"
+btn.TextColor3 = Color3.fromRGB(100, 255, 100)
+btn.TextSize = 14
+btn.Font = Enum.Font.GothamBold
+btn.Parent = mainFrame
+Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+
+-- ============================================================
+-- Minimize / Restore
+-- ============================================================
+minBtn.MouseButton1Click:Connect(function()
+    openBtn.Position = mainFrame.Position
+    mainFrame.Visible = false
+    openBtn.Visible = true
+end)
+
+openBtn.MouseButton1Click:Connect(function()
+    mainFrame.Position = openBtn.Position
+    mainFrame.Visible = true
+    openBtn.Visible = false
+end)
+
+-- ============================================================
+-- Dragging (jeden handler dla obu elementów)
+-- ============================================================
+local dragState = nil -- { obj, startPos, dragStart, ignoreBtn }
+
+local function beginDrag(obj, input, ignoreBtn)
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1
+        and input.UserInputType ~= Enum.UserInputType.Touch then
+        return
+    end
+    if ignoreBtn then
+        local m = uis:GetMouseLocation()
+        local ap = ignoreBtn.AbsolutePosition
+        local as = ignoreBtn.AbsoluteSize
+        if m.X >= ap.X and m.X <= ap.X + as.X
+            and m.Y >= ap.Y and m.Y <= ap.Y + as.Y then
+            return
+        end
+    end
+    dragState = {
+        obj = obj,
+        startPos = obj.Position,
+        dragStart = input.Position,
+    }
+end
+
+mainFrame.InputBegan:Connect(function(input)
+    beginDrag(mainFrame, input, minBtn)
+end)
+
+openBtn.InputBegan:Connect(function(input)
+    beginDrag(openBtn, input, nil)
+end)
+
+uis.InputChanged:Connect(function(input)
+    if not dragState then return end
+    if input.UserInputType ~= Enum.UserInputType.MouseMovement
+        and input.UserInputType ~= Enum.UserInputType.Touch then
+        return
+    end
+    local d = input.Position - dragState.dragStart
+    dragState.obj.Position = UDim2.new(
+        dragState.startPos.X.Scale,
+        dragState.startPos.X.Offset + d.X,
+        dragState.startPos.Y.Scale,
+        dragState.startPos.Y.Offset + d.Y
+    )
+end)
+
+uis.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        dragState = nil
+    end
+end)
+
+-- ============================================================
+-- Log (naprawiony limit linii)
+-- ============================================================
+local MAX_LOG_LINES = 8
+
+local function log(msg)
+    local lines = {}
+    for line in (tostring(msg) .. "\n" .. dt.Text):gmatch("[^\r\n]+") do
+        table.insert(lines, line)
+    end
+    while #lines > MAX_LOG_LINES do
+        table.remove(lines)
+    end
+    dt.Text = table.concat(lines, "\n")
+end
+
+-- ============================================================
+-- Safe path resolver (bez loadstring)
+-- np. "game.ReplicatedStorage.Folder.Remote"
+-- lub "ReplicatedStorage.Folder.Remote"
+-- ============================================================
+local function resolvePath(path)
+    if not path or path == "" or path:lower() == "auto" then
+        return nil
+    end
+    -- Usuń ewentualny prefix "game."
+    path = path:gsub("^game%.", "")
+    local current = game
+    for segment in path:gmatch("[^%.]+") do
+        current = current:FindFirstChild(segment)
+        if not current then return nil end
+    end
+    return current
+end
+
+-- ============================================================
+-- Sending
+-- ============================================================
+local function sendTextChat(msg)
+    if not tcs then return false, "TextChatService not available" end
+    local channels = tcs:FindFirstChild("TextChannels")
+    if not channels then return false, "No TextChannels" end
+    local list = channels:GetChildren()
+    if #list == 0 then return false, "No channels" end
+
+    local target = channels:FindFirstChild("RBXGeneral") or list[1]
+    local ok, err = pcall(function()
+        target:SendAsync(msg)
+    end)
+    if ok then return true, "" end
+    return false, tostring(err)
+end
+
+local function findLegacy(remotePath)
+    local explicit = resolvePath(remotePath)
+    if explicit and explicit:IsA("RemoteEvent") then
+        return explicit
+    end
+    if explicit and explicit:IsA("Folder") then
+        local say = explicit:FindFirstChild("SayMessageRequest")
+        if say and say:IsA("RemoteEvent") then return say end
+    end
+
+    local common = {
+        rep:FindFirstChild("DefaultChatSystemChatEvents"),
+        rep:FindFirstChild("SayMessageRequest"),
+        rep:FindFirstChild("SendMessage"),
+        rep:FindFirstChild("PlayerChat"),
+    }
+    for _, o in ipairs(common) do
+        if o then
+            if o:IsA("RemoteEvent") then return o end
+            if o:IsA("Folder") then
+                local say = o:FindFirstChild("SayMessageRequest")
+                if say and say:IsA("RemoteEvent") then return say end
+            end
+        end
+    end
+
+    for _, o in ipairs(rep:GetDescendants()) do
+        if o:IsA("RemoteEvent") then
+            local n = o.Name:lower()
+            if n:find("chat") or n:find("say") or n:find("message") then
+                return o
+            end
+        end
+    end
+    return nil
+end
+
+local function sendLegacy(msg, remotePath)
+    local remote = findLegacy(remotePath)
+    if not remote then return false, "No legacy chat remote found" end
+
+    local ok1, err1 = pcall(function() remote:FireServer(msg, "All") end)
+    if ok1 then return true, "" end
+
+    local ok2, err2 = pcall(function() remote:FireServer(msg) end)
+    if ok2 then return true, "" end
+
+    return false, "FireServer failed: " .. tostring(err1 or err2)
+end
+
+local function normalizeMethod(method)
+    method = tostring(method or ""):lower()
+    if method:find("textchat") then return "textchat" end
+    if method:find("legacy") then return "legacy" end
+    return "auto"
+end
+
+local function sendPublic(msg, method, remotePath)
+    method = normalizeMethod(method)
+    if method == "textchat" then
+        local ok, err = sendTextChat(msg)
+        if ok then log("[OK] TextChatService") return true end
+        log("[FAIL] TextChatService: " .. err)
+        return false
+    elseif method == "legacy" then
+        local ok, err = sendLegacy(msg, remotePath)
+        if ok then log("[OK] Legacy Remote") return true end
+        log("[FAIL] Legacy Remote: " .. err)
+        return false
+    else
+        local ok, err = sendTextChat(msg)
+        if ok then log("[OK] Auto -> TextChatService") return true end
+        log("[Auto] TextChat failed: " .. err .. ", trying Legacy...")
+        local ok2, err2 = sendLegacy(msg, remotePath)
+        if ok2 then log("[OK] Auto -> Legacy Remote") return true end
+        log("[FAIL] All public methods failed: " .. err2)
+        return false
+    end
+end
+
+-- ============================================================
+-- Loop (task.spawn + task.wait)
+-- ============================================================
+local running = false
+local loopThread = nil
+
+local function start()
+    if running then return end
+
+    local interval = tonumber(ib.Text)
+    if not interval or interval <= 0 then
+        interval = 5
+        ib.Text = "5"
+    end
+
+    running = true
+    sl.Text = "Status: RUNNING (every " .. interval .. "s) | " .. normalizeMethod(mbox.Text)
+    sl.TextColor3 = Color3.fromRGB(100, 255, 100)
+    btn.Text = "STOP"
+    btn.TextColor3 = Color3.fromRGB(255, 100, 100)
+
+    loopThread = task.spawn(function()
+        while running do
+            sendPublic(mb.Text, mbox.Text, rbox.Text)
+            local waited = 0
+            while running and waited < interval do
+                task.wait(0.1)
+                waited = waited + 0.1
+            end
+        end
+    end)
+end
+
+local function stop()
+    running = false
+    loopThread = nil
+    sl.Text = "Status: OFF | " .. normalizeMethod(mbox.Text)
+    sl.TextColor3 = Color3.fromRGB(255, 100, 100)
+    btn.Text = "START"
+    btn.TextColor3 = Color3.fromRGB(100, 255, 100)
+end
+
+btn.MouseButton1Click:Connect(function()
+    if running then stop() else start() end
+end)
+
+log("Auto Chat Public - GUI TIDAK HILANG SAAT MATI (ResetOnSpawn = false)")
+log("Minimize: klik '-' → tombol '+' muncul di posisi terakhir GUI.")
+log("Restore: klik '+' → GUI kembali di posisi tombol '+'.")
